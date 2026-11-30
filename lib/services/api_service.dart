@@ -30,6 +30,7 @@ import 'dart:typed_data';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data.dart';
+import 'doner_v109.dart';
 
 /// Society API base (live, verified 31 Oct 2026).
 const String societyApiBase =
@@ -58,6 +59,7 @@ class PublicDonor {
     required this.address,
       this.photo = '',
     required this.ts,
+    this.lastDonationMs,
   });
 
   final String name;
@@ -69,6 +71,31 @@ class PublicDonor {
     final String photo;
   final String ts;
 
+  /// Last donation, epoch ms (optional; Worker v1.0.9). Null = never
+  /// recorded. The directory derives the availability badge from it
+  /// (90-day rule, see doner_v109.dart); never a phone, never private.
+  final int? lastDonationMs;
+
+  /// Availability badge, derived from [lastDonationMs] (90-day rule).
+  DonorAvailability get availability => donorAvailability(
+        lastDonationMs: lastDonationMs,
+        onBreak: false,
+        now: DateTime.now(),
+      );
+
+  static int? _lastDonationOf(Map<String, dynamic> j) {
+    final Object? v = j['lastDonation'];
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) {
+      final int? ms = int.tryParse(v);
+      if (ms != null) return ms;
+      final DateTime? d = DateTime.tryParse(v);
+      if (d != null) return d.millisecondsSinceEpoch;
+    }
+    return null;
+  }
+
   factory PublicDonor.fromJson(Map<String, dynamic> j) => PublicDonor(
         name: _s(j['name']),
         group: _s(j['group']),
@@ -78,6 +105,7 @@ class PublicDonor {
         address: _s(j['address']),
         ts: _s(j['ts'] ?? j['createdAt'] ?? j['date']),
       photo: _s(j['photo'] ?? j['photoUrl'] ?? j['image']),
+      lastDonationMs: _lastDonationOf(j),
       );
 }
 
@@ -93,6 +121,7 @@ class AdminDonor extends PublicDonor {
     required super.ts,
       super.photo,
     required this.phone,
+    super.lastDonationMs,
   });
 
   final String phone;
@@ -107,6 +136,7 @@ class AdminDonor extends PublicDonor {
         ts: _s(j['ts'] ?? j['createdAt'] ?? j['date']),
       photo: _s(j['photo'] ?? j['photoUrl'] ?? j['image']),
         phone: _s(j['phone']),
+        lastDonationMs: PublicDonor._lastDonationOf(j),
       );
 }
 
@@ -271,6 +301,270 @@ class ApiService {
     }
   }
 
+  /// DELETE with the same never-throw, Urdu-error contract as [_post].
+  /// Used for feed-post / comment / SOS deletes (v1.0.9). The server
+  /// is the final judge on ownership (Bearer author match or
+  /// X-Admin-Key); a 401/403 surfaces as the caller's message.
+  static Future<ApiResult<void>> _delete(
+    String path, {
+    Map<String, String>? headers,
+    String unauthorizedMessage = _serverBusy,
+  }) async {
+    HttpClient? client;
+    try {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+      final request =
+          await client.deleteUrl(Uri.parse('$societyApiBase$path'));
+      headers?.forEach(request.headers.set);
+      final response =
+          await request.close().timeout(const Duration(seconds: 20));
+      await response.transform(utf8.decoder).join();
+      if (response.statusCode == HttpStatus.unauthorized ||
+          response.statusCode == HttpStatus.forbidden) {
+        return ApiResult.err(unauthorizedMessage);
+      }
+      if (response.statusCode != HttpStatus.ok &&
+          response.statusCode != HttpStatus.noContent) {
+        return const ApiResult.err(_serverBusy);
+      }
+      return const ApiResult.ok(null);
+    } on SocketException {
+      return const ApiResult.err(_offline);
+    } catch (_) {
+      return const ApiResult.err(_serverBusy);
+    } finally {
+      client?.close(force: true);
+    }
+  }
+
+  /// Headers for an admin call: the session-only PIN as X-Admin-Key,
+  /// exactly like [fetchAdminDonors]. Never stored, never logged.
+  static Map<String, String> _adminHeaders(String pin) =>
+      {'X-Admin-Key': pin};
+
+  // ================= v1.0.9 — AREAS + PRESIDENTS =================
+
+  /// GET /api/areas — public JSON: president name + photo URL per
+  /// level (Division → District → City → Area). Photos are Drive
+  /// public direct URLs. Empty list on any failure: the caller falls
+  /// back to the bundled `areas` map in lib/data.dart.
+  static Future<List<AreaNode>> fetchAreas() async {
+    final r = await _get('/api/areas');
+    if (!r.ok || r.data == null) return const [];
+    Object? raw = r.data!['_list'];
+    if (raw is! List) {
+      for (final String key in const ['areas', 'nodes', 'data', 'items']) {
+        if (r.data![key] is List) {
+          raw = r.data![key];
+          break;
+        }
+      }
+    }
+    if (raw is! List) return const [];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(AreaNode.fromJson)
+        .where((AreaNode n) => n.name.isNotEmpty)
+        .toList();
+  }
+
+  /// POST /api/admin/areas — admin adds an area in any city + sets
+  /// that area's in-charge (name + Drive public photo link pasted by
+  /// the admin; the app holds no Drive write credentials). [pin] is
+  /// the session-only admin PIN (X-Admin-Key header).
+  static Future<ApiResult<void>> adminAddArea({
+    required String pin,
+    required String district,
+    required String city,
+    required String area,
+    required String inchargeName,
+    required String photoUrl,
+  }) {
+    return _post(
+      '/api/admin/areas',
+      <String, dynamic>{
+        'district': district,
+        'city': city,
+        'area': area,
+        'incharge': inchargeName,
+        'photo': photoUrl,
+      },
+      headers: _adminHeaders(pin),
+      unauthorizedMessage: 'غلط PIN، یا ایڈمن رسائی ابھی سیٹ نہیں ہوئی',
+    );
+  }
+
+  // ================= v1.0.9 — SOS BOARD =================
+
+  /// GET /api/sos — server SOS board, newest first, auto-expire 72h
+  /// server-side. Filters by blood group / district when given.
+  static Future<ApiResult<List<SosBoardEntry>>> fetchSosBoard({
+    String? group,
+    String? district,
+  }) async {
+    final String query = <String>[
+      if (group != null && group.isNotEmpty)
+        'group=${Uri.encodeComponent(group)}',
+      if (district != null && district.isNotEmpty)
+        'district=${Uri.encodeComponent(district)}',
+    ].join('&');
+    final r = await _get('/api/sos${query.isEmpty ? '' : '?$query'}');
+    if (!r.ok) return ApiResult.err(r.error);
+    return ApiResult.ok(_listOf(r, SosBoardEntry.fromJson));
+  }
+
+  /// POST /api/sos — publishes an SOS to the server board. The caller
+  /// ALSO keeps the local 72h copy (offline-first, as before). The
+  /// payload (see doner_v109.buildSosPayload) always carries the
+  /// requester's location (GPS coords + Maps link, or typed address).
+  static Future<ApiResult<void>> publishSos(
+      Map<String, dynamic> payload) async {
+    return _post(
+      '/api/sos',
+      payload,
+      headers: await _authHeaders(),
+      unauthorizedMessage: 'لاگ اِن ضروری ہے',
+    );
+  }
+
+  /// DELETE /api/sos/:id — owner (Bearer) or admin (X-Admin-Key).
+  static Future<ApiResult<void>> deleteSos(String id,
+      {String? adminPin}) async {
+    final Map<String, String>? headers = adminPin != null &&
+            adminPin.isNotEmpty
+        ? _adminHeaders(adminPin)
+        : await _authHeaders();
+    return _delete(
+      '/api/sos/${Uri.encodeComponent(id)}',
+      headers: headers,
+      unauthorizedMessage: 'یہ درخواست حذف کرنے کی اجازت نہیں',
+    );
+  }
+
+  // ================= v1.0.9 — FEED DELETE =================
+
+  /// DELETE /api/feed/posts/:id — post owner (Bearer author match) or
+  /// admin (X-Admin-Key). Deletes the post + its likes + comments.
+  static Future<ApiResult<void>> deleteSocialPost(String postId,
+      {String? adminPin}) async {
+    final Map<String, String>? headers = adminPin != null &&
+            adminPin.isNotEmpty
+        ? _adminHeaders(adminPin)
+        : await _authHeaders();
+    return _delete(
+      '/api/feed/posts/${Uri.encodeComponent(postId)}',
+      headers: headers,
+      unauthorizedMessage: 'یہ پوسٹ حذف کرنے کی اجازت نہیں',
+    );
+  }
+
+  /// DELETE /api/feed/posts/:id/comments/:cid — comment owner or admin.
+  static Future<ApiResult<void>> deleteSocialComment({
+    required String postId,
+    required String commentId,
+    String? adminPin,
+  }) async {
+    final Map<String, String>? headers = adminPin != null &&
+            adminPin.isNotEmpty
+        ? _adminHeaders(adminPin)
+        : await _authHeaders();
+    return _delete(
+      '/api/feed/posts/${Uri.encodeComponent(postId)}/comments/'
+      '${Uri.encodeComponent(commentId)}',
+      headers: headers,
+      unauthorizedMessage: 'یہ کمنٹ حذف کرنے کی اجازت نہیں',
+    );
+  }
+
+  // ================= v1.0.9 — CAMPS =================
+
+  /// GET /api/camps — public list, newest first.
+  static Future<ApiResult<List<Camp>>> fetchCamps() async {
+    final r = await _get('/api/camps');
+    if (!r.ok) return ApiResult.err(r.error);
+    return ApiResult.ok(_listOf(r, Camp.fromJson));
+  }
+
+  /// POST /api/camps — admin only (X-Admin-Key). Fields: title, date
+  /// (epoch ms), time, venue, district, notes.
+  static Future<ApiResult<void>> createCamp({
+    required String pin,
+    required String title,
+    required int dateMs,
+    required String time,
+    required String venue,
+    required String district,
+    required String notes,
+  }) {
+    return _post(
+      '/api/camps',
+      <String, dynamic>{
+        'title': title,
+        'date': dateMs,
+        'time': time,
+        'venue': venue,
+        'district': district,
+        'notes': notes,
+      },
+      headers: _adminHeaders(pin),
+      unauthorizedMessage: 'غلط PIN، یا ایڈمن رسائی ابھی سیٹ نہیں ہوئی',
+    );
+  }
+
+  /// POST /api/camps/:id/rsvp — logged-in member, one RSVP per user.
+  static Future<ApiResult<void>> rsvpCamp(String campId) async {
+    return _post(
+      '/api/camps/${Uri.encodeComponent(campId)}/rsvp',
+      const <String, dynamic>{},
+      headers: await _authHeaders(),
+      unauthorizedMessage: 'لاگ اِن ضروری ہے',
+    );
+  }
+
+  /// GET /api/camps/:id/rsvps — admin only.
+  static Future<ApiResult<List<String>>> fetchCampRsvps(
+      String campId, String pin) async {
+    final r = await _get(
+      '/api/camps/${Uri.encodeComponent(campId)}/rsvps',
+      headers: _adminHeaders(pin),
+    );
+    if (!r.ok) return ApiResult.err(r.error);
+    final List<String> names = <String>[];
+    final Object? raw = r.data?['_list'] ?? r.data?['rsvps'];
+    if (raw is List) {
+      for (final Object? e in raw) {
+        if (e is Map<String, dynamic>) {
+          final String n = _s(e['name'] ?? e['email']);
+          if (n.isNotEmpty) names.add(n);
+        } else if (e is String && e.isNotEmpty) {
+          names.add(e);
+        }
+      }
+    }
+    return ApiResult.ok(names);
+  }
+
+  // ================= v1.0.9 — PUSH TOKENS =================
+
+  /// POST /api/push-tokens {token, groups, districts} — registers the
+  /// device for SOS / camp alerts. Called via PushService.sync once
+  /// Firebase is configured; today it is never reached (no token).
+  static Future<ApiResult<void>> registerPushToken({
+    required String token,
+    required List<String> groups,
+    required List<String> districts,
+  }) async {
+    return _post(
+      '/api/push-tokens',
+      <String, dynamic>{
+        'token': token,
+        'groups': groups,
+        'districts': districts,
+      },
+      headers: await _authHeaders(),
+    );
+  }
+
   static List<T> _listOf<T>(
     ApiResult<Map<String, dynamic>?> r,
     T Function(Map<String, dynamic>) fromJson,
@@ -303,6 +597,8 @@ class ApiService {
 
   /// Registers a donor on the server. Phone is sent (admin-only there)
   /// but never logged and never returned to any public view.
+  /// [lastDonationMs] (optional, v1.0.9) records the donor's last
+  /// donation so the directory can show the availability badge.
   static Future<ApiResult<void>> submitDonor({
     required String name,
     required String phone,
@@ -311,8 +607,9 @@ class ApiService {
     required String area,
     required String address,
     required String group,
+    int? lastDonationMs,
   }) {
-    return _post('/api/donors', {
+    final Map<String, dynamic> body = {
       'name': name,
       'phone': phone,
       'province': province,
@@ -320,7 +617,26 @@ class ApiService {
       'area': area,
       'address': address,
       'group': group,
-    });
+    };
+    if (lastDonationMs != null && lastDonationMs > 0) {
+      body['lastDonation'] = lastDonationMs;
+    }
+    return _post('/api/donors', body);
+  }
+
+  /// Updates the logged-in user's own server record with their latest
+  /// donation date (v1.0.9; match by email on the Worker). Called from
+  /// the donation tracker ("update my server record"). Fail-soft: a
+  /// Worker that does not serve this route yet returns an error and
+  /// the local record is untouched.
+  static Future<ApiResult<void>> updateMyLastDonation(
+      int lastDonationMs) async {
+    return _post(
+      '/api/donors/me',
+      {'lastDonation': lastDonationMs},
+      headers: await _authHeaders(),
+      unauthorizedMessage: 'لاگ اِن ضروری ہے',
+    );
   }
 
   /// Feed posts, newest first.
@@ -637,6 +953,139 @@ class SocialComment {
         author: _s(j['author'] ?? j['name']),
         text: _s(j['text'] ?? j['comment']),
         ts: _s(j['ts'] ?? j['createdAt'] ?? j['date']),
+      );
+}
+
+/// One server SOS board entry (v1.0.9): an urgent blood request
+/// published to the Worker (`GET /api/sos`), newest first, auto-expire
+/// 72h server-side. Location (GPS coords + Maps link, or typed
+/// address) is shown on the board — tap opens Google Maps. No phone
+/// numbers are ever part of a board entry.
+class SosBoardEntry {
+  const SosBoardEntry({
+    required this.id,
+    required this.group,
+    required this.hospital,
+    required this.city,
+    required this.district,
+    required this.area,
+    required this.units,
+    required this.patient,
+    required this.name,
+    required this.urgency,
+    required this.createdAtMs,
+    required this.location,
+  });
+
+  final String id;
+  final String group;
+  final String hospital;
+  final String city;
+  final String district;
+  final String area;
+  final int units;
+  final String patient;
+  final String name;
+  final String urgency;
+  final int createdAtMs;
+  final RequestLocation location;
+
+  bool get isActive =>
+      DateTime.now().millisecondsSinceEpoch - createdAtMs <
+      const Duration(hours: 72).inMilliseconds;
+
+  factory SosBoardEntry.fromJson(Map<String, dynamic> j) {
+    final Object? ts = j['createdAtMs'] ?? j['ts'] ?? j['createdAt'];
+    final int created = ts is int
+        ? ts
+        : ts is num
+            ? ts.toInt()
+            : int.tryParse('$ts') ?? 0;
+    final Object? units = j['units'];
+    return SosBoardEntry(
+      id: _s(j['id'] ?? j['key']),
+      group: _s(j['group']),
+      hospital: _s(j['hospital'] ?? j['place']),
+      city: _s(j['city']),
+      district: _s(j['district']),
+      area: _s(j['area']),
+      units: units is int ? units : int.tryParse('$units') ?? 1,
+      patient: _s(j['patient']),
+      name: _s(j['name'] ?? j['author']),
+      urgency: _s(j['urgency']),
+      createdAtMs: created,
+      location: RequestLocation.fromJson(j),
+    );
+  }
+}
+
+/// One blood camp / drive (v1.0.9): admin posts it, members RSVP,
+/// and a local reminder is stored on the phone (no new plugin).
+class Camp {
+  const Camp({
+    required this.id,
+    required this.title,
+    required this.dateMs,
+    required this.time,
+    required this.venue,
+    required this.district,
+    required this.notes,
+    this.rsvpCount = 0,
+    this.rsvped = false,
+  });
+
+  final String id;
+  final String title;
+  final int dateMs;
+  final String time;
+  final String venue;
+  final String district;
+  final String notes;
+  final int rsvpCount;
+  final bool rsvped;
+
+  DateTime get date => DateTime.fromMillisecondsSinceEpoch(dateMs);
+
+  String get dateText =>
+      '${date.day}/${date.month}/${date.year}${time.isNotEmpty ? ' • $time' : ''}';
+
+  bool get isUpcoming =>
+      dateMs >=
+      DateTime.now().millisecondsSinceEpoch - const Duration(days: 1).inMilliseconds;
+
+  factory Camp.fromJson(Map<String, dynamic> j) {
+    final Object? d = j['date'] ?? j['dateMs'] ?? j['ts'];
+    final int dateMs = d is int
+        ? d
+        : d is num
+            ? d.toInt()
+            : int.tryParse('$d') ??
+                (DateTime.tryParse('$d')?.millisecondsSinceEpoch ?? 0);
+    final Object? count = j['rsvpCount'] ?? j['rsvps'];
+    return Camp(
+      id: _s(j['id'] ?? j['key']),
+      title: _s(j['title']),
+      dateMs: dateMs,
+      time: _s(j['time']),
+      venue: _s(j['venue'] ?? j['place']),
+      district: _s(j['district']),
+      notes: _s(j['notes'] ?? j['description']),
+      rsvpCount:
+          count is int ? count : int.tryParse('$count') ?? 0,
+      rsvped: j['rsvped'] == true,
+    );
+  }
+
+  Camp copyWith({bool? rsvped, int? rsvpCount}) => Camp(
+        id: id,
+        title: title,
+        dateMs: dateMs,
+        time: time,
+        venue: venue,
+        district: district,
+        notes: notes,
+        rsvpCount: rsvpCount ?? this.rsvpCount,
+        rsvped: rsvped ?? this.rsvped,
       );
 }
 

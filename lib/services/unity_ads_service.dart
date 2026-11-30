@@ -53,6 +53,20 @@ class UnityAdsService {
   static bool _rewardedLoading = false;
   static bool _interstitialLoading = false;
 
+  // ---- App-open interstitial (v1.0.9, user-CONFIRMED rule) ----
+  // On EVERY app open — no free opens, no 3rd-open rule, no 12h/24h
+  // window. Once per process (cold start only); best-effort silent
+  // no-op on failure, never blocks startup. The rule stays
+  // remote-configurable (doner.json ads.app_open_interstitial_every_open
+  // + app_open_interstitial_min_gap_minutes, defaults: true / 0) so it
+  // can be tuned later without a build. This is SEPARATE from the
+  // tab-switch 2-hour cap below, which is unchanged.
+  static bool _appOpenShown = false;
+  static bool _appOpenRetried = false;
+  static DateTime? _lastAppOpenAdAt;
+  static const String _prefsKeyLastAppOpenAd =
+      'unity_last_appopen_interstitial_at_ms';
+
   // ---- Interstitial frequency cap (Jaani, 3 Nov 2026) ----
   // STRICT: max 1 interstitial per visitor per 2 hours.
   // Persisted in SharedPreferences so the cap survives app restarts.
@@ -70,6 +84,11 @@ class UnityAdsService {
       final millis = prefs.getInt(_prefsKeyLastAd);
       if (millis != null && millis > 0) {
         _lastInterstitialAt = DateTime.fromMillisecondsSinceEpoch(millis);
+      }
+      final appOpenMillis = prefs.getInt(_prefsKeyLastAppOpenAd);
+      if (appOpenMillis != null && appOpenMillis > 0) {
+        _lastAppOpenAdAt =
+            DateTime.fromMillisecondsSinceEpoch(appOpenMillis);
       }
     } catch (_) {
       // Prefs unavailable: _lastInterstitialAt stays null.
@@ -274,6 +293,69 @@ class UnityAdsService {
       return;
     }
     _showInterstitialNow(onDone);
+  }
+
+  /// App-open interstitial (v1.0.9): once per cold start, on EVERY app
+  /// open by default (remote-configurable). Call after the first frame
+  /// from HomeShell; never blocks startup — a failed load/show is a
+  /// silent no-op and the call simply returns.
+  static void showAppOpenInterstitial() {
+    if (_appOpenShown) return;
+    _appOpenShown = true;
+    if (!adsEnabled) return;
+    final RemoteConfig cfg = remoteConfigService.config;
+    if (!cfg.appOpenInterstitialEveryOpen) return;
+    final int gapMinutes = cfg.appOpenInterstitialMinGapMinutes;
+    if (gapMinutes > 0) {
+      final DateTime? last = _lastAppOpenAdAt;
+      if (last != null &&
+          DateTime.now().difference(last).inMinutes < gapMinutes) {
+        return;
+      }
+    }
+    if (!_initialized) {
+      // The SDK is still starting up (init runs unawaited in main):
+      // retry once after 8s instead of losing this launch's ad.
+      if (!_appOpenRetried) {
+        _appOpenRetried = true;
+        Future.delayed(const Duration(seconds: 8), () {
+          _appOpenShown = false;
+          showAppOpenInterstitial();
+        });
+      }
+      return;
+    }
+    _lastAppOpenAdAt = DateTime.now();
+    unawaited(_saveAppOpenCapState());
+    _showInterstitialNow(() {});
+  }
+
+  /// Persist the last app-open ad timestamp (best-effort, never throws).
+  static Future<void> _saveAppOpenCapState() async {
+    try {
+      final prefs = await SharedPreferences.getInstance()
+          .timeout(const Duration(seconds: 5));
+      final last = _lastAppOpenAdAt;
+      if (last != null) {
+        await prefs.setInt(_prefsKeyLastAppOpenAd, last.millisecondsSinceEpoch);
+      }
+    } catch (_) {
+      // Silent.
+    }
+  }
+
+  /// Rewarded video after EVERY blood request sent (v1.0.9,
+  /// user-CONFIRMED rule). Best-effort: the request is already saved
+  /// before this runs, and a failed ad never blocks anything. The
+  /// caller fires it with `unawaited(...)` after a successful submit.
+  /// Remote switch: ads.blood_request_rewarded (default true).
+  static Future<void> showRewardedAfterBloodRequest() async {
+    if (!remoteConfigService.config.bloodRequestRewarded) return;
+    try {
+      await showRewardedAd();
+    } catch (_) {
+      // Silent: the request already succeeded.
+    }
   }
 
   static bool _capAllows() {

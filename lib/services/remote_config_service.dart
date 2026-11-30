@@ -160,6 +160,18 @@ class AdsConfig {
     this.societyNameEn = 'AMAN BLOOD DONOR SOCIETY OF PAKISTAN',
     this.homeTaglineUr = 'آپ کا ایک قطرہ خون — کسی کی پوری زندگی',
     this.homeTaglineEn = '🩸 خون عطیہ کریں، زندگیاں بچائیں 🩸',
+    // v1.0.9 — remote content rule: photos + texts come from the
+    // server first, bundled fallback second. Empty URL = bundled asset.
+    this.chairmanPhotoUrl = '',
+    this.spokesmanPhotoUrl = '',
+    this.supportAdText = 'ایپ کو بہتر بنانے میں ہیلپ کریں',
+    this.texts = const <String, String>{},
+    // v1.0.9 — ad frequency (user-confirmed defaults): app-open
+    // interstitial on EVERY open, rewarded after EVERY blood request.
+    // Remote-tunable without a build; defaults apply when missing.
+    this.appOpenInterstitialEveryOpen = true,
+    this.appOpenInterstitialMinGapMinutes = 0,
+    this.bloodRequestRewarded = true,
   });
   final String displayName;
   final String logoUrl;
@@ -172,6 +184,21 @@ class AdsConfig {
   final String societyNameEn;
   final String homeTaglineUr;
   final String homeTaglineEn;
+  final String chairmanPhotoUrl;
+  final String spokesmanPhotoUrl;
+  final String supportAdText;
+  final Map<String, String> texts;
+  final bool appOpenInterstitialEveryOpen;
+  final int appOpenInterstitialMinGapMinutes;
+  final bool bloodRequestRewarded;
+
+  /// Remote text for a new screen, with a bundled fallback when the
+  /// key is missing. [texts] keys: sos_title, sos_subtitle,
+  /// camps_title, camps_subtitle, areas_title, areas_subtitle.
+  String text(String key, String fallback) {
+    final String? v = texts[key];
+    return v == null || v.trim().isEmpty ? fallback : v;
+  }
   static const RemoteConfig defaults = RemoteConfig();
   factory RemoteConfig.fromJson(Map<String, dynamic> j) => RemoteConfig(
         displayName: (j['display_name'] ?? '').toString(),
@@ -203,6 +230,25 @@ class AdsConfig {
         homeTaglineEn:
             (j['home_tagline_en'] ?? '🩸 خون عطیہ کریں، زندگیاں بچائیں 🩸')
                 .toString(),
+        chairmanPhotoUrl: (j['chairman_photo_url'] ?? '').toString(),
+        spokesmanPhotoUrl: (j['spokesman_photo_url'] ?? '').toString(),
+        supportAdText: (j['support_ad_text'] ??
+                'ایپ کو بہتر بنانے میں ہیلپ کریں')
+            .toString(),
+        texts: ((j['texts'] as Map?)?.cast<String, dynamic>() ??
+                const <String, dynamic>{})
+            .map((String k, dynamic v) =>
+                MapEntry<String, String>(k, v.toString())),
+        appOpenInterstitialEveryOpen:
+            ((j['ads'] as Map?)?['app_open_interstitial_every_open']
+                        as bool?) ??
+                    true,
+        appOpenInterstitialMinGapMinutes: int.tryParse(
+                '${(j['ads'] as Map?)?['app_open_interstitial_min_gap_minutes'] ?? 0}') ??
+            0,
+        bloodRequestRewarded:
+            ((j['ads'] as Map?)?['blood_request_rewarded'] as bool?) ??
+                true,
       );
 }
 

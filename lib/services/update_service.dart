@@ -20,11 +20,19 @@
 /// V1.3 nag fix (Jaani's complaint): the launch check no longer nags
 /// every launch. A version the user dismissed ("بعد میں") is recorded
 /// under 'dismissed_update_code' and never prompts again on launch;
-/// a future newer version prompts again. On launch the APK downloads
-/// in the BACKGROUND and the install prompt is shown ONCE when it
-/// completes. If that version's APK is already downloaded, the install
-/// prompt is shown directly instead of re-downloading. The manual check
-/// still shows its dialog regardless of dismissal, exactly as before.
+/// a future newer version prompts again. The manual check still shows
+/// its dialog regardless of dismissal, exactly as before.
+///
+/// v1.0.9 prompt-first (Jaani Studio parity): on launch the user is
+/// ASKED first — the update dialog appears and the APK downloads only
+/// after the user taps "اپ ڈیٹ" (previously the launch check silently
+/// auto-downloaded, spending mobile data without asking). Once the user
+/// has tapped Update, the APK downloads in the BACKGROUND and the
+/// install prompt is shown ONCE when it completes. If that version's
+/// APK is already downloaded, the install prompt is shown directly
+/// instead of re-downloading. A download already in flight from an
+/// earlier session is re-attached, never duplicated (Jaani Build 13
+/// reconcile in [downloadAndInstall]).
 ///
 /// v1.0.7 background-download rework (Jaani, 3 Nov 2026): the APK no
 /// longer downloads through Dart HttpClient (dies with the app). It
@@ -166,6 +174,13 @@ class UpdateService {
   /// Guards the poll loop: exactly one tracker per download id.
   static int? _trackedDownloadId;
 
+  /// Jaani Build 13 mirror: true while a [downloadAndInstall] flow
+  /// (reconcile → enqueue → poll) is in flight in this session. A
+  /// second tap in that window is answered, not executed — the old
+  /// `_trackedDownloadId` guard alone missed the window after the
+  /// 10-minute poll loop ends while the system download still runs.
+  static bool _downloadFlowActive = false;
+
   /// Per-version APK file name, so an already-downloaded APK for the
   /// same version is reused instead of re-downloaded.
   static String _apkFileName(int versionCode) =>
@@ -267,6 +282,46 @@ class UpdateService {
     }
   }
 
+  /// Parses the version manifest into an [UpdateInfo]. Pure —
+  /// unit-tested; the mirror of Jaani's `updateInfoFromManifest`
+  /// (`tj-pro-build/src/lib/services/update_service.dart`), minus the
+  /// per-ABI `urls`/`versionCodes` maps — Doner's manifest format is
+  /// universal (one `versionCode` + one `url`, see
+  /// `doner-version.json`) and that format is unchanged. Returns null
+  /// when the manifest has no usable version + URL.
+  static UpdateInfo? updateInfoFromManifest(Map<String, dynamic> data) {
+    final remoteCode = data['versionCode'];
+    final url = data['url'];
+    if (remoteCode is! int || url is! String || url.isEmpty) return null;
+    return UpdateInfo(
+      versionCode: remoteCode,
+      versionName: (data['versionName'] as String?) ?? 'v$remoteCode',
+      url: url,
+      notes: (data['notes'] as String?) ?? '',
+    );
+  }
+
+  /// Pure launch-prompt decision (test seam for [checkOnLaunch]):
+  /// prompt only when the manifest version is NEWER than the
+  /// installed one AND the user has not dismissed exactly that
+  /// version. A dismissed version never re-prompts; a future newer
+  /// version prompts again.
+  static bool shouldPromptForUpdate({
+    required int remoteCode,
+    required int installedCode,
+    required int? dismissedCode,
+  }) =>
+      remoteCode > installedCode && dismissedCode != remoteCode;
+
+  static Future<int> _installedVersionCode() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      return int.tryParse(info.buildNumber) ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   /// Manual-check entry point with distinguished failure modes.
   /// Returns the status plus [UpdateInfo] when a newer version exists.
   /// Never throws.
@@ -289,25 +344,16 @@ class UpdateService {
       if (data is! Map<String, dynamic>) {
         return const UpdateCheckOutcome(UpdateCheckResult.manifestNotFound);
       }
-      final remoteCode = data['versionCode'];
-      final url = data['url'];
-      if (remoteCode is! int || url is! String || url.isEmpty) {
+      final info = updateInfoFromManifest(data);
+      if (info == null) {
         return const UpdateCheckOutcome(UpdateCheckResult.manifestNotFound);
       }
-      final info = await PackageInfo.fromPlatform();
-      final currentCode = int.tryParse(info.buildNumber) ?? 0;
-      if (remoteCode <= currentCode) {
+      final packageInfo = await PackageInfo.fromPlatform();
+      final currentCode = int.tryParse(packageInfo.buildNumber) ?? 0;
+      if (info.versionCode <= currentCode) {
         return const UpdateCheckOutcome(UpdateCheckResult.upToDate);
       }
-      return UpdateCheckOutcome(
-        UpdateCheckResult.available,
-        UpdateInfo(
-          versionCode: remoteCode,
-          versionName: (data['versionName'] as String?) ?? 'v$remoteCode',
-          url: url,
-          notes: (data['notes'] as String?) ?? '',
-        ),
-      );
+      return UpdateCheckOutcome(UpdateCheckResult.available, info);
     } on SocketException {
       return const UpdateCheckOutcome(UpdateCheckResult.noInternet);
     } catch (_) {
@@ -362,6 +408,78 @@ class UpdateService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Removes a DownloadManager entry + its (partial) file via the
+  /// native `removeDownload` method (Jaani Build 13 mirror). Fail-soft:
+  /// an old native side without the method simply leaves the entry,
+  /// and the enqueue-time destination hygiene still protects the retry.
+  static Future<void> _removeDownload(int downloadId) async {
+    try {
+      await _channel.invokeMethod<bool>(
+        'removeDownload',
+        <String, Object>{'downloadId': downloadId},
+      );
+    } catch (_) {}
+  }
+
+  /// Jaani Build 13 mirror (`_reconcilePendingDownload` in Jaani's
+  /// update_service.dart): enqueue-time reconciliation — before any
+  /// new enqueue, look at the download a previous tap / session left
+  /// behind. Returns true when the existing download fully handles
+  /// this tap (poll re-attached, or Install surfaced for the APK
+  /// already on disk); false when the caller should proceed to
+  /// exactly ONE fresh enqueue (any stale entry has already been
+  /// removed at that point). A status the channel cannot answer
+  /// ('unknown') falls through to the fresh enqueue, as in Jaani —
+  /// the fixed per-version file name keeps that enqueue safe.
+  static Future<bool> _reconcilePendingDownload(UpdateInfo update) async {
+    final saved = await _loadDownload();
+    if (saved == null) return false;
+    final st = await _downloadStatus(saved.downloadId);
+    final s = st['status'] as String?;
+    if (saved.update.versionCode != update.versionCode) {
+      // Another version's leftover: remove it so it can never block
+      // or confuse this update, then enqueue fresh.
+      await _removeDownload(saved.downloadId);
+      await _clearDownload();
+      return false;
+    }
+    if (s == 'running' || s == 'pending' || s == 'paused') {
+      if (_trackedDownloadId == saved.downloadId) {
+        // A poll is already watching this exact download — attaching
+        // a second watcher would double-fire the install intent.
+        _snackbar('اپ ڈیٹ پہلے سے ڈاؤن لوڈ ہو رہی ہے — مکمل ہونے دیں۔');
+        return true;
+      }
+      launchProgress.value =
+          const UpdateDownloadProgress(received: 0, total: -1);
+      unawaited(_trackDownload(saved));
+      _snackbar('اپ ڈیٹ پہلے سے ڈاؤن لوڈ ہو رہی ہے — مکمل ہونے دیں۔');
+      return true;
+    }
+    if (s == 'success') {
+      final path = _resolveApkPath(
+        st['localUri'] as String?,
+        saved.apkPath,
+      );
+      if (path != null && await File(path).exists()) {
+        await _clearDownload();
+        _showInstallPrompt(update, File(path));
+        return true;
+      }
+      // Marked successful but the file is gone — clean up and let
+      // the caller enqueue fresh.
+      await _removeDownload(saved.downloadId);
+      await _clearDownload();
+      return false;
+    }
+    if (s == 'unknown') return false;
+    // failed / not_found: remove the dead entry + its partial file
+    // so nothing poisons the retry, then enqueue exactly once.
+    await _removeDownload(saved.downloadId);
+    await _clearDownload();
+    return false;
   }
 
   /// Resolves the APK file path from a DownloadManager local URI,
@@ -450,9 +568,13 @@ class UpdateService {
   ///    session (or fires the install prompt if it already finished).
   /// 2. If the version's APK is already on disk, the install prompt is
   ///    shown directly instead of re-downloading.
-  /// 3. Otherwise the APK downloads in the background via
-  ///    DownloadManager (system notification + in-flow banner show real
-  ///    progress) and the install prompt is shown ONCE on completion.
+  /// 3. Otherwise the update DIALOG is shown (Jaani Studio parity,
+  ///    v1.0.9) — the APK downloads only after the user taps "اپ ڈیٹ".
+  ///    No silent auto-download on launch, no mobile data spent
+  ///    without consent. The download itself still runs in the
+  ///    background via DownloadManager (system notification + in-flow
+  ///    banner show real progress) and the install prompt is shown
+  ///    ONCE on completion.
   /// A failed background download stays silent — no nag, no error popup.
   static Future<void> checkOnLaunch(BuildContext context) async {
     final saved = await _loadDownload();
@@ -484,7 +606,13 @@ class UpdateService {
 
     final update = await fetchUpdate();
     if (update == null) return;
-    if (await _dismissedCode() == update.versionCode) return;
+    if (!shouldPromptForUpdate(
+      remoteCode: update.versionCode,
+      installedCode: await _installedVersionCode(),
+      dismissedCode: await _dismissedCode(),
+    )) {
+      return;
+    }
 
     File? existing;
     try {
@@ -503,7 +631,7 @@ class UpdateService {
           existing = legacy;
         }
       } catch (_) {
-        // Ignore; fall through to a fresh download.
+        // Ignore; fall through to the update prompt below.
       }
     }
     if (existing != null) {
@@ -511,14 +639,24 @@ class UpdateService {
       return;
     }
 
-    launchProgress.value =
-        const UpdateDownloadProgress(received: 0, total: -1);
-    final dl = await _enqueueDownload(update);
-    if (dl == null) {
-      launchProgress.value = null;
-      return;
-    }
-    unawaited(_trackDownload(dl));
+    // Jaani Studio parity (v1.0.9): ASK FIRST. The download starts
+    // only when the user taps "اپ ڈیٹ" in this dialog — previously
+    // this point silently auto-enqueued the download. The dialog's
+    // Update button drives the same background DownloadManager
+    // download + install prompt as the manual check.
+    _showLaunchUpdatePrompt(update);
+  }
+
+  /// Synchronous launch-prompt display (this method has no awaits, so
+  /// the navigator context is never used across an async gap): shows
+  /// the update dialog through the global navigator context, so the
+  /// prompt appears even if the launch screen's context is gone by
+  /// the time the manifest fetch returns. No-op when the navigator
+  /// has no context yet — the next launch prompts again.
+  static void _showLaunchUpdatePrompt(UpdateInfo update) {
+    final promptContext = navigatorKey.currentContext;
+    if (promptContext == null) return;
+    showUpdateDialog(promptContext, update);
   }
 
   /// Manual check: shows a specific message for each outcome —
@@ -653,17 +791,46 @@ class UpdateService {
 
   /// Downloads the APK in the BACKGROUND via Android DownloadManager and
   /// fires the system install prompt when ready. Never attempts a
-  /// silent install. Used by the manual check's "اپ ڈیٹ" button.
+  /// silent install. Used by the update dialog's "اپ ڈیٹ" button
+  /// (launch prompt + manual check alike).
   ///
   /// Jaani's order (2 Nov 2026, reworked 3 Nov 2026): tapping "اپ ڈیٹ"
   /// must NOT lock the app behind a modal progress dialog. The download
   /// runs in the background (system notification + in-flow banner show
   /// live progress), the user keeps using the app, and the install
   /// prompt appears only when the APK is ready.
+  ///
+  /// Jaani Build 13 mirror: a second tap while a flow is already in
+  /// flight is ANSWERED, never executed — the pre-Build-13 guard
+  /// (`_trackedDownloadId != null`) missed the window after the
+  /// 10-minute poll loop ends while the system download still runs,
+  /// and the second tap enqueued a duplicate download.
   static Future<void> downloadAndInstall(
     BuildContext context,
     UpdateInfo update,
   ) async {
+    if (_downloadFlowActive) {
+      _snackbar('اپ ڈیٹ پہلے سے ڈاؤن لوڈ ہو رہی ہے — مکمل ہونے دیں۔');
+      return;
+    }
+    _downloadFlowActive = true;
+    try {
+      await _downloadAndInstallFlow(context, update);
+    } finally {
+      _downloadFlowActive = false;
+    }
+  }
+
+  /// The download flow proper (see [downloadAndInstall] for the
+  /// in-flight guard that wraps it).
+  static Future<void> _downloadAndInstallFlow(
+    BuildContext context,
+    UpdateInfo update,
+  ) async {
+    // Jaani Build 13: reconcile FIRST — a download a previous tap /
+    // session left behind is re-attached or surfaced, never duplicated.
+    if (await _reconcilePendingDownload(update)) return;
+
     bool canInstall = true;
     try {
       canInstall =
@@ -687,7 +854,6 @@ class UpdateService {
       );
       return;
     }
-    if (_trackedDownloadId != null) return; // already downloading
     launchProgress.value =
         const UpdateDownloadProgress(received: 0, total: -1);
     _snackbar(

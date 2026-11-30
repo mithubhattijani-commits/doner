@@ -28,8 +28,10 @@
 // admin PIN screen shows the phone list (admin endpoint only, PIN
 // session-only). Camera support needs a full release (native plugin),
 // so 1.3.0+7 is NOT a Shorebird patch. The update nag is fixed:
-// a dismissed version never re-prompts on launch, and the launch
-// download now runs in the background with a single install prompt.
+// a dismissed version never re-prompts on launch. v1.0.9: the launch
+// check now ASKS first (Jaani Studio parity) — the APK downloads only
+// after the user taps Update; it runs in the background with a single
+// install prompt when ready.
 // V1.2.2 adds server-driven remote config (services/config_service.dart):
 // home contacts, announcement banner, all InfoTab texts and the
 // donorCard/compatibility/directory feature flags come from
@@ -60,6 +62,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'admin_area_sheet.dart';
+import 'camps_page.dart';
 import 'data.dart';
 import 'services/ad_service.dart';
 import 'services/api_service.dart';
@@ -70,6 +74,11 @@ import 'services/unity_ads_service.dart';
 import 'services/update_service.dart';
 import 'incharge_donor_page.dart';
 import 'office_bearers_page.dart';
+import 'sos_board_page.dart';
+import 'whatsapp_alert_sheet.dart';
+import 'services/doner_v109.dart';
+import 'services/location_service.dart';
+import 'services/push_service.dart';
 import 'services/app_language.dart';
 import 'package:flutter/services.dart';
 
@@ -175,6 +184,12 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     _refreshTimer = Timer.periodic(const Duration(seconds: 60), (_) => _refreshWebsiteData());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) UpdateService.checkOnLaunch(context);
+    });
+    // v1.0.9 — Unity interstitial on EVERY app open (user-confirmed).
+    // Best-effort, after the first frame, never blocks startup; the
+    // service itself no-ops when ads are off / not initialized yet.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      UnityAdsService.showAppOpenInterstitial();
     });
     // Remote-config force-update kill-switch: check once after the first
     // frame, and again whenever a fresh config lands in the background.
@@ -642,6 +657,16 @@ class SosRequest {
   final String phone;
   final int createdAtMs;
 
+  /// v1.0.9: district / area / patient / urgency + the requester's
+  /// current location (GPS coords + Maps link, or the typed address
+  /// when GPS was denied). All optional so older stored requests
+  /// (without these keys) still load cleanly.
+  final String district;
+  final String area;
+  final String patient;
+  final String urgency;
+  final RequestLocation location;
+
   const SosRequest({
     required this.id,
     required this.group,
@@ -651,7 +676,40 @@ class SosRequest {
     required this.name,
     required this.phone,
     required this.createdAtMs,
+    this.district = '',
+    this.area = '',
+    this.patient = '',
+    this.urgency = 'فوری',
+    this.location = const RequestLocation(),
   });
+
+  /// Server payload (v1.0.9): always carries the location.
+  Map<String, dynamic> get serverPayload => buildSosPayload(
+        group: group,
+        hospital: hospital,
+        city: city,
+        district: district.isEmpty ? city : district,
+        area: area,
+        units: units,
+        name: name,
+        patient: patient.isEmpty ? name : patient,
+        urgency: urgency,
+        location: location,
+        createdAtMs: createdAtMs,
+      );
+
+  /// WhatsApp alert text for this request (Samiullah + Nigraan).
+  String get alertText => buildBloodRequestAlert(
+        group: group,
+        patient: patient.isEmpty ? name : patient,
+        place: hospital,
+        district: district.isEmpty ? city : district,
+        area: area,
+        units: units,
+        urgency: urgency,
+        requesterName: name,
+        location: location,
+      );
 
   bool get isActive =>
       DateTime.now().millisecondsSinceEpoch - createdAtMs <
@@ -682,19 +740,34 @@ class SosRequest {
         name: name,
         phone: phone,
         createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        district: district,
+        area: area,
+        patient: patient,
+        urgency: urgency,
+        location: location,
       );
 
   /// Shareable Urdu request card — the user sends this themselves.
-  String get shareText =>
-      '🚨 *فوری خون کی ضرورت ہے* 🚨\n'
-      '🩸 بلڈ گروپ: $group\n'
-      '🏥 اسپتال: $hospital\n'
-      '📍 شہر: $city\n'
-      '🧧 یونٹس: $units\n'
-      '👤 رابطہ: $name\n'
-      '📞 $phone\n'
-      '⏰ یہ درخواست 72 گھنٹے تک فعال رہتی ہے۔\n'
-      '📲 ڈونر ایپ کے ذریعے بھیجی گئی — Aman Blood Donor Society of Pakistan';
+  /// v1.0.9: includes the location (GPS + Maps link, or typed address).
+  String get shareText {
+    final StringBuffer b = StringBuffer()
+      ..writeln('🚨 *فوری خون کی ضرورت ہے* 🚨')
+      ..writeln('🩸 بلڈ گروپ: $group')
+      ..writeln('🏥 اسپتال: $hospital')
+      ..writeln('📍 شہر: $city')
+      ..writeln('🧧 یونٹس: $units')
+      ..writeln('👤 رابطہ: $name')
+      ..writeln('📞 $phone');
+    if (location.hasCoords) {
+      b.writeln('📍 لوکیشن: ${location.mapsLink}');
+    } else if (location.addressText.trim().isNotEmpty) {
+      b.writeln('🏠 پتہ: ${location.addressText.trim()}');
+    }
+    b
+      ..writeln('⏰ یہ درخواست 72 گھنٹے تک فعال رہتی ہے۔')
+      ..write('📲 ڈونر ایپ کے ذریعے بھیجی گئی — Aman Blood Donor Society of Pakistan');
+    return b.toString();
+  }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
@@ -705,6 +778,11 @@ class SosRequest {
         'name': name,
         'phone': phone,
         'createdAtMs': createdAtMs,
+        'district': district,
+        'area': area,
+        'patient': patient,
+        'urgency': urgency,
+        ...location.toJson(),
       };
 
   factory SosRequest.fromJson(Map<String, dynamic> j) => SosRequest(
@@ -716,6 +794,11 @@ class SosRequest {
         name: (j['name'] ?? '') as String,
         phone: (j['phone'] ?? '') as String,
         createdAtMs: (j['createdAtMs'] ?? 0) as int,
+        district: (j['district'] ?? '') as String,
+        area: (j['area'] ?? '') as String,
+        patient: (j['patient'] ?? '') as String,
+        urgency: (j['urgency'] ?? 'فوری') as String,
+        location: RequestLocation.fromJson(j),
       );
 }
 
@@ -797,6 +880,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
     if (created != null) {
       setState(() => _sos = <SosRequest>[..._sos, created]);
       await _saveSos();
+      // v1.0.9: publish to the server board too (best-effort — the
+      // local 72h copy is already saved, so a server failure loses
+      // nothing). Then the WhatsApp alert sheet (Samiullah + Nigraan,
+      // with location), then the rewarded ad AFTER the request was
+      // successfully submitted (best-effort, never blocking).
+      unawaited(ApiService.publishSos(created.serverPayload));
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) => BloodRequestAlertSheet(message: created.alertText),
+      );
+      unawaited(UnityAdsService.showRewardedAfterBloodRequest());
     }
   }
 
@@ -854,6 +950,19 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 8),
         _sosBody(),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SosBoardPage()),
+              );
+            },
+            icon: const Icon(Icons.list_alt),
+            label: const Text('تمام فوری درخواستیں دیکھیں (سرور بورڈ)'),
+          ),
+        ),
       ],
     );
   }
@@ -934,6 +1043,24 @@ class _HomeTabState extends State<HomeTab> with WidgetsBindingObserver {
                   : '⏳ مدت ختم — دوبارہ فعال کر کے دوبارہ شیئر کریں۔',
               style: const TextStyle(color: Colors.black54, fontSize: 13),
             ),
+            if (r.location.hasCoords)
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () async {
+                    final Uri uri = Uri.parse(r.location.mapsLink);
+                    if (await canLaunchUrl(uri)) {
+                      await launchUrl(uri,
+                          mode: LaunchMode.externalApplication);
+                    }
+                  },
+                  icon: const Icon(Icons.location_on, size: 18),
+                  label: const Text('لوکیشن دیکھیں (گوگل میپس)'),
+                ),
+              )
+            else if (r.location.addressText.isNotEmpty)
+              Text('🏠 ${r.location.addressText}',
+                  style: const TextStyle(color: Colors.black54, fontSize: 13)),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -1302,10 +1429,22 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   final TextEditingController _hospital = TextEditingController();
   final TextEditingController _city = TextEditingController();
+  final TextEditingController _district = TextEditingController();
+  final TextEditingController _area = TextEditingController();
+  final TextEditingController _patient = TextEditingController();
+  final TextEditingController _address = TextEditingController();
   final TextEditingController _name = TextEditingController();
   final TextEditingController _phone = TextEditingController();
   String _group = bloodGroups.first;
+  String _urgency = 'فوری';
   int _units = 1;
+
+  /// v1.0.9: the requester's current location (GPS). Null = not
+  /// captured yet / permission denied — then the typed address
+  /// below is the fallback and the request still goes through.
+  RequestLocation? _location;
+  bool _locating = false;
+  String? _locationNote;
 
   @override
   void initState() {
@@ -1314,10 +1453,16 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
     if (p != null) {
       _hospital.text = p.hospital;
       _city.text = p.city;
+      _district.text = p.district;
+      _area.text = p.area;
+      _patient.text = p.patient;
+      _address.text = p.location.addressText;
       _name.text = p.name;
       _phone.text = p.phone;
       if (bloodGroups.contains(p.group)) _group = p.group;
+      if (p.urgency.isNotEmpty) _urgency = p.urgency;
       _units = p.units;
+      if (p.location.hasCoords) _location = p.location;
     }
   }
 
@@ -1325,14 +1470,40 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
   void dispose() {
     _hospital.dispose();
     _city.dispose();
+    _district.dispose();
+    _area.dispose();
+    _patient.dispose();
+    _address.dispose();
     _name.dispose();
     _phone.dispose();
     super.dispose();
   }
 
+  /// Asks for the current GPS location (OS permission dialog, reason
+  /// declared in AndroidManifest). Denied / off / timeout = null and
+  /// the manual address field below is used instead — the request is
+  /// never stuck without a location.
+  Future<void> _captureLocation() async {
+    setState(() {
+      _locating = true;
+      _locationNote = null;
+    });
+    final RequestLocation? got = await LocationService.currentLocation();
+    if (!mounted) return;
+    setState(() {
+      _locating = false;
+      _location = got;
+      _locationNote = got == null
+          ? 'لوکیشن نہیں ملی — اجازت نہیں ملی یا لوکیشن بند ہے۔ نیچے پتہ لکھیں۔'
+          : null;
+    });
+  }
+
   void _submit() {
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final int now = DateTime.now().millisecondsSinceEpoch;
+    final RequestLocation loc = _location ??
+        RequestLocation(addressText: _address.text.trim());
     final SosRequest r = SosRequest(
       id: now.toString(),
       group: _group,
@@ -1342,6 +1513,13 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
       name: _name.text.trim(),
       phone: _phone.text.trim(),
       createdAtMs: now,
+      district: _district.text.trim().isEmpty
+          ? _city.text.trim()
+          : _district.text.trim(),
+      area: _area.text.trim(),
+      patient: _patient.text.trim(),
+      urgency: _urgency,
+      location: loc,
     );
     Navigator.pop(context, r);
   }
@@ -1368,7 +1546,7 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
               ),
               const SizedBox(height: 4),
               const Text(
-                'درخواست آپ کے فون میں محفوظ رہے گی اور 72 گھنٹے بعد خود ختم ہو جائے گی۔',
+                'درخواست آپ کے فون میں محفوظ رہے گی، سرور بورڈ پر بھی جائے گی، اور 72 گھنٹے بعد خود ختم ہو جائے گی۔',
                 style: TextStyle(color: Colors.black54),
               ),
               if (widget.prefill != null) ...[
@@ -1408,12 +1586,73 @@ class _SosRequestSheetState extends State<SosRequestSheet> {
               ),
               const SizedBox(height: 12),
               TextFormField(
+                controller: _patient,
+                decoration: const InputDecoration(
+                    labelText: 'مریض کا نام (خالی ہو تو رابطہ کا نام)',
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _urgency,
+                decoration: const InputDecoration(
+                    labelText: 'ایمرجنسی', border: OutlineInputBorder()),
+                items: const ['فوری', 'بہت فوری', '24 گھنٹے میں']
+                    .map((String u) => DropdownMenuItem<String>(
+                          value: u,
+                          child: Text(u),
+                        ))
+                    .toList(),
+                onChanged: (String? v) {
+                  if (v != null) setState(() => _urgency = v);
+                },
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
                 controller: _city,
                 decoration: const InputDecoration(
                     labelText: 'شہر *', border: OutlineInputBorder()),
                 validator: (String? v) => (v == null || v.trim().isEmpty)
                     ? 'شہر ضروری ہے'
                     : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _district,
+                decoration: const InputDecoration(
+                    labelText: 'ضلع (خالی ہو تو شہر ہی ضلع)',
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _area,
+                decoration: const InputDecoration(
+                    labelText: 'علاقہ', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              // v1.0.9 — current location: GPS first, typed address as
+              // fallback. The request never waits on location.
+              OutlinedButton.icon(
+                onPressed: _locating ? null : _captureLocation,
+                icon: const Icon(Icons.my_location, size: 18),
+                label: Text(_locating
+                    ? 'لوکیشن لی جا رہی ہے…'
+                    : _location == null
+                        ? '📍 میری موجودہ لوکیشن شامل کریں'
+                        : '📍 لوکیشن شامل ہے — ${ _location!.lat!.toStringAsFixed(4)}, ${_location!.lng!.toStringAsFixed(4)}'),
+              ),
+              if (_locationNote != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(_locationNote!,
+                      style: const TextStyle(
+                          color: Colors.black54, fontSize: 13)),
+                ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _address,
+                decoration: const InputDecoration(
+                    labelText: 'پتہ (لوکیشن نہ ملے تو یہاں لکھیں)',
+                    border: OutlineInputBorder()),
               ),
               const SizedBox(height: 12),
               DropdownButtonFormField<int>(
@@ -1516,12 +1755,21 @@ class _SocialFeedTabState extends State<SocialFeedTab> with WidgetsBindingObserv
   String? _likingId;
   Timer? _pollTimer;
 
+  /// v1.0.9 — feed delete: the logged-in member's name (owner match)
+  /// and the session-only admin PIN (admin may delete any post).
+  String _myName = '';
+  String? _adminPin;
+  String? _deletingId;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _pollTimer = Timer.periodic(const Duration(seconds: 60), (_) => _load());
     _load();
+    AuthService.currentUser().then((AuthUser? u) {
+      if (mounted) setState(() => _myName = u?.name ?? '');
+    });
   }
   @override
   void dispose() {
@@ -1605,9 +1853,81 @@ class _SocialFeedTabState extends State<SocialFeedTab> with WidgetsBindingObserv
     final changed = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => SocialCommentsSheet(post: post),
+      builder: (_) => SocialCommentsSheet(
+          post: post, adminPin: _adminPin, myName: _myName),
     );
     if (changed == true && mounted) _load();
+  }
+
+  /// v1.0.9 — admin PIN for this tab session only (never stored).
+  /// Enables delete on every post while the tab is open.
+  Future<void> _askAdminPin() async {
+    final TextEditingController pin = TextEditingController();
+    final String? value = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('ایڈمن PIN'),
+        content: TextField(
+          controller: pin,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+              labelText: 'ایڈمن PIN', border: OutlineInputBorder()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('منسوخ کریں'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(pin.text.trim()),
+            child: const Text('ٹھیک ہے'),
+          ),
+        ],
+      ),
+    );
+    if (value != null && value.isNotEmpty && mounted) {
+      setState(() => _adminPin = value);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('ایڈمن موڈ اس سیشن کے لیے فعال ہے')),
+      );
+    }
+  }
+
+  /// v1.0.9 — Facebook-style delete: owner or admin, confirm dialog,
+  /// removed locally on server success.
+  Future<void> _deletePost(SocialPost post) async {
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('پوسٹ حذف کریں؟'),
+        content: const Text('یہ پوسٹ اور اس کے کمنٹس حذف ہو جائیں گے۔'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('رہنے دیں'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            child: const Text('حذف کریں'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() => _deletingId = post.id);
+    final ApiResult<void> r =
+        await ApiService.deleteSocialPost(post.id, adminPin: _adminPin);
+    if (!mounted) return;
+    setState(() => _deletingId = null);
+    if (r.ok) {
+      setState(() => _posts.removeWhere((SocialPost p) => p.id == post.id));
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(r.error ?? 'پوسٹ حذف نہیں ہو سکی')),
+      );
+    }
   }
 
   @override
@@ -1634,7 +1954,13 @@ class _SocialFeedTabState extends State<SocialFeedTab> with WidgetsBindingObserv
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            IconButton(
+              icon: Icon(_adminPin == null
+                  ? Icons.admin_panel_settings_outlined
+                  : Icons.admin_panel_settings),
+              tooltip: 'ایڈمن PIN',
+              onPressed: _askAdminPin,
+            ),
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: 'فیڈ دوبارہ لوڈ کریں',
@@ -1754,6 +2080,19 @@ class _SocialFeedTabState extends State<SocialFeedTab> with WidgetsBindingObserv
                           icon: const Icon(Icons.comment_outlined),
                           label: Text('${post.commentCount} کمنٹ'),
                         ),
+                        if (canDeleteFeedItem(
+                            authorName: post.author,
+                            myName: _myName,
+                            adminPinActive: _adminPin != null))
+                          TextButton.icon(
+                            onPressed: _deletingId == post.id
+                                ? null
+                                : () => _deletePost(post),
+                            icon: const Icon(Icons.delete_outline,
+                                color: Colors.red),
+                            label: const Text('حذف کریں',
+                                style: TextStyle(color: Colors.red)),
+                          ),
                       ],
                     ),
                   ),
@@ -1982,9 +2321,17 @@ class SocialCommentsSheet extends StatefulWidget {
   const SocialCommentsSheet({
     super.key,
     required this.post,
+    this.adminPin,
+    this.myName = '',
   });
 
   final SocialPost post;
+
+  /// v1.0.9: session-only admin PIN + the viewer's name (owner match)
+  /// for comment delete. Both optional — without them no delete
+  /// affordance shows.
+  final String? adminPin;
+  final String myName;
 
   @override
   State<SocialCommentsSheet> createState() => _SocialCommentsSheetState();
@@ -1997,6 +2344,44 @@ class _SocialCommentsSheetState extends State<SocialCommentsSheet> {
   bool _busy = false;
   String? _error;
   String _userName = '';
+  String? _deletingId;
+
+  /// v1.0.9 — comment delete (owner or admin), confirm + remove locally.
+  Future<void> _deleteComment(SocialComment c) async {
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('کمنٹ حذف کریں؟'),
+        content: const Text('یہ کمنٹ حذف ہو جائے گا۔'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('رہنے دیں'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            child: const Text('حذف کریں'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() => _deletingId = c.id);
+    final ApiResult<void> r = await ApiService.deleteSocialComment(
+      postId: widget.post.id,
+      commentId: c.id,
+      adminPin: widget.adminPin,
+    );
+    if (!mounted) return;
+    setState(() => _deletingId = null);
+    if (r.ok) {
+      setState(
+          () => _comments.removeWhere((SocialComment x) => x.id == c.id));
+    } else {
+      setState(() => _error = r.error);
+    }
+  }
 
   @override
   void initState() {
@@ -2096,10 +2481,32 @@ class _SocialCommentsSheetState extends State<SocialCommentsSheet> {
                                 style: const TextStyle(
                                     fontWeight: FontWeight.w700)),
                             const SizedBox(height: 2),
-                            Text('👤 ${c.author}'
-                                '${c.ts.isNotEmpty ? ' — ${displayDateTime(c.ts)}' : ''}',
-                                style: const TextStyle(
-                                    color: Colors.black54, fontSize: 12)),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text('👤 ${c.author}'
+                                      '${c.ts.isNotEmpty ? ' — ${displayDateTime(c.ts)}' : ''}',
+                                      style: const TextStyle(
+                                          color: Colors.black54,
+                                          fontSize: 12)),
+                                ),
+                                if (canDeleteFeedItem(
+                                    authorName: c.author,
+                                    myName: widget.myName.isNotEmpty
+                                        ? widget.myName
+                                        : _userName,
+                                    adminPinActive:
+                                        widget.adminPin != null))
+                                  IconButton(
+                                    icon: const Icon(Icons.delete_outline,
+                                        color: Colors.red, size: 20),
+                                    tooltip: 'حذف کریں',
+                                    onPressed: _deletingId == c.id
+                                        ? null
+                                        : () => _deleteComment(c),
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
                       ),
@@ -2522,9 +2929,17 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
   List<String> _liveAreas = <String>[];
   Timer? _pollTimer;
 
+  /// v1.0.9: server areas + presidents (GET /api/areas), merged with
+  /// the bundled areas map; bundled data is the fallback when the
+  /// server has nothing (or is unreachable).
+  List<AreaNode> _serverNodes = [];
+
   /// Blood-group filter for the donor list. Emergencies are about the
   /// RIGHT group, not the whole list — null means "all groups".
   String? _groupFilter;
+
+  /// v1.0.9: show only donors who are currently eligible to donate.
+  bool _onlyAvailable = false;
 
   // Live public donors, cached per area selection (in-memory only).
   // The cache holds FILTERED rows (name + group + address only);
@@ -2540,7 +2955,8 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
   void initState() {
         super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _pollTimer = Timer.periodic(const Duration(seconds: 60), (_) => _refreshLiveData());}
+    _pollTimer = Timer.periodic(const Duration(seconds: 60), (_) => _refreshLiveData());
+    _loadAreas();}
 
   @override
   void dispose() {
@@ -2601,6 +3017,94 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
     }
     _liveAreas = found;
     setState(() {});
+  }
+
+  /// v1.0.9: fetch the server area/president list. Silent on failure
+  /// — the bundled areas + in-charge card stay as the fallback.
+  Future<void> _loadAreas() async {
+    final List<AreaNode> nodes = await ApiService.fetchAreas();
+    if (!mounted) return;
+    setState(() => _serverNodes = nodes);
+  }
+
+  /// v1.0.9 — president card for a level (district / city / area):
+  /// "ye Lahore ka sadr hai" with photo + areas below. Falls back to
+  /// the district in-charge card when the server knows no president
+  /// for this level, and to nothing for an area without one.
+  Widget _presidentCard({required String level, required String name}) {
+    final AreaNode? node = presidentFor(_serverNodes, level, name);
+    if (node == null || !node.hasPresident) {
+      if (level == 'district') return _inchargeCard();
+      return const SizedBox.shrink();
+    }
+    final String title = node.presidentTitle.isNotEmpty
+        ? node.presidentTitle
+        : level == 'area'
+            ? 'علاقے کے صدر'
+            : 'صدر';
+    return Card(
+      color: const Color(0xFFE8F5E9),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            _presidentPhoto(node.presidentPhotoUrl, node.presidentName),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(node.presidentName,
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w900, fontSize: 16)),
+                  Text(title, style: const TextStyle(fontSize: 13)),
+                  Text('یہ $name ${level == 'area' ? 'علاقے' : 'کے'} صدر ہیں',
+                      style: const TextStyle(
+                          fontSize: 12, color: Colors.black54)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// President photo (Drive http URL / data URI / raw base64) or the
+  /// first letter, same pattern as the in-charge photo.
+  Widget _presidentPhoto(String photo, String name) {
+    final Widget fallback = Container(
+      width: 52,
+      height: 52,
+      color: const Color(0xFFC8102E),
+      alignment: Alignment.center,
+      child: Text(name.isNotEmpty ? name[0] : '-',
+          style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w900,
+              fontSize: 22)),
+    );
+    if (photo.isEmpty) return ClipOval(child: fallback);
+    try {
+      if (photo.startsWith('data:image')) {
+        return ClipOval(
+            child: Image.memory(base64Decode(photo.split(',').last),
+                width: 52, height: 52, fit: BoxFit.cover));
+      }
+      if (photo.startsWith('http')) {
+        return ClipOval(
+            child: Image.network(photo,
+                width: 52,
+                height: 52,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => fallback));
+      }
+      return ClipOval(
+          child: Image.memory(base64Decode(photo),
+              width: 52, height: 52, fit: BoxFit.cover));
+    } catch (_) {
+      return ClipOval(child: fallback);
+    }
   }
 
 
@@ -2898,13 +3402,26 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
       );
     } else if (_level == 'areas') {
       final known = areas[_district!] ?? const <String>[];
-      final List<String> allAreas = <String>[...known, ..._liveAreas.where((a) => !known.contains(a))];
+      // v1.0.9: server areas first, bundled + live-donor areas fill gaps.
+      final List<String> serverAreas = _serverNodes
+          .where((AreaNode n) =>
+              n.level == 'area' &&
+              (n.parentName == _district || n.parentName.isEmpty))
+          .map((AreaNode n) => n.name)
+          .toList();
+      final List<String> allAreas = mergeAreaNames(
+        serverAreas: serverAreas,
+        bundledAreas: <String>[
+          ...known,
+          ..._liveAreas.where((String a) => !known.contains(a)),
+        ],
+      );
       body = ListView(
         padding: const EdgeInsets.all(16),
         children: [
           _crumbs(),
           const SizedBox(height: 12),
-          _inchargeCard(),
+          _presidentCard(level: 'district', name: _district!),
           const SizedBox(height: 8),
           Text('$_district — علاقہ منتخب کریں:',
               style:
@@ -2943,6 +3460,8 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
         children: [
           _crumbs(),
           const SizedBox(height: 12),
+          _presidentCard(level: 'area', name: _area!),
+          const SizedBox(height: 8),
           Row(
             children: [
               Expanded(
@@ -3007,8 +3526,48 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
       } else {
         shown = base;
       }
+      // v1.0.9: hide donors who donated < 90 days ago when the
+      // "only available" filter is on.
+      final List<PublicDonor> visible = _onlyAvailable
+          ? shown
+              .where((PublicDonor d) =>
+                  d.availability == DonorAvailability.available)
+              .toList()
+          : shown;
 
       
+        /// v1.0.9 — availability badge from lastDonation (90-day rule).
+        Widget availChip(String label, Color color) {
+          return Container(
+            padding:
+                const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(label,
+                style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    color: color)),
+          );
+        }
+
+        Widget availabilityBadge(PublicDonor d) {
+          final DonorAvailability a = d.availability;
+          if (a == DonorAvailability.available) {
+            return availChip('دستیاب ✅', const Color(0xFF2E7D32));
+          }
+          if (a == DonorAvailability.recentlyDonated) {
+            final int days = daysUntilEligible(
+                lastDonationMs: d.lastDonationMs, now: DateTime.now());
+            return availChip(
+                'حال ہی میں عطیہ — $days دن بعد',
+                const Color(0xFFEF6C00));
+          }
+          return availChip('وقفے پر', Colors.black54);
+        }
+
         /// Donor photo (data URI / http / raw base64) or the blood-group avatar.
         Widget donorAvatar(PublicDonor d) {
               final Widget fallback = CircleAvatar(
@@ -3037,7 +3596,7 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
       return Column(
         children: [
           _groupFilterRow(donors),
-          if (shown.isEmpty)
+          if (visible.isEmpty)
             const Card(
               child: Padding(
                 padding: EdgeInsets.all(16),
@@ -3048,7 +3607,7 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
               ),
             )
           else
-            ...withNativeAds(shown.map((d) => Card(
+            ...withNativeAds(visible.map((d) => Card(
                 child: Padding(
                   padding: const EdgeInsets.all(12),
                   child: Row(
@@ -3083,6 +3642,7 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
                                             fontWeight: FontWeight.w800,
                                             color: Colors.black87)),
                                   ),
+                                availabilityBadge(d),
                               ],
                             ),
                             if (d.address.isNotEmpty)
@@ -3241,6 +3801,15 @@ class _DirectoryTabState extends State<DirectoryTab> with WidgetsBindingObserver
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // v1.0.9: hide donors who are ineligible (< 90 days since
+        // their last donation) behind this filter.
+        FilterChip(
+          label: const Text('صرف دستیاب ڈونرز'),
+          selected: _onlyAvailable,
+          onSelected: (_) =>
+              setState(() => _onlyAvailable = !_onlyAvailable),
+        ),
+        const SizedBox(height: 8),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -4183,6 +4752,36 @@ class _AdminScreenState extends State<AdminScreen> {
                   child: Text(_busy ? 'لوڈ ہو رہا ہے…' : 'ایڈمن لسٹ دیکھیں'),
                 ),
               ),
+              // v1.0.9: admin manual area add (PIN verified = donors
+              // loaded). The sheet posts to the Worker; the PIN stays
+              // session-only and is never stored.
+              if (_donors != null) ...[
+                const SizedBox(height: 12),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () async {
+                      final ScaffoldMessengerState messenger =
+                          ScaffoldMessenger.of(context);
+                      final bool? added =
+                          await showModalBottomSheet<bool>(
+                        context: context,
+                        isScrollControlled: true,
+                        builder: (_) =>
+                            AdminAreaSheet(pin: _pin.text.trim()),
+                      );
+                      if (added == true && mounted) {
+                        messenger.showSnackBar(
+                          const SnackBar(
+                              content: Text('علاقہ شامل ہو گیا ✅')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.add_location_alt),
+                    label: const Text('نیا علاقہ شامل کریں'),
+                  ),
+                ),
+              ],
               if (_error != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 12),
@@ -4309,6 +4908,10 @@ class _InfoTabState extends State<InfoTab> {
   List<int> _donations = <int>[];
   bool _loadingDonations = true;
 
+  /// v1.0.9: "update my server record" state (tracker → Worker).
+  bool _serverSyncBusy = false;
+  String? _serverSyncMessage;
+
   @override
   void initState() {
     super.initState();
@@ -4323,6 +4926,19 @@ class _InfoTabState extends State<InfoTab> {
       _user = u;
       _loadingUser = false;
     });
+    // v1.0.9: push-token registration (no-op until Firebase is
+    // configured — see services/push_service.dart).
+    if (u != null) {
+      unawaited(PushService.sync(
+        groups: <String>[u.group],
+        districts: <String>[u.city],
+        register: (String token) => ApiService.registerPushToken(
+          token: token,
+          groups: <String>[u.group],
+          districts: <String>[u.city],
+        ),
+      ));
+    }
   }
 
   Future<void> _openAuth() async {
@@ -4581,9 +5197,11 @@ Widget _languageCard() {
         ],
         sectionTitle('ہماری قیادت'),
         _leaderCard('assets/chairman.jpg', config.chairman.name,
-            config.chairman.title, config.leadershipChairman),
+            config.chairman.title, config.leadershipChairman,
+            remoteUrl: remoteConfigService.config.chairmanPhotoUrl),
         _leaderCard('assets/spokesman.png', config.spokesperson.name,
-            config.spokesperson.title, config.leadershipSpokesperson),
+            config.spokesperson.title, config.leadershipSpokesperson,
+            remoteUrl: remoteConfigService.config.spokesmanPhotoUrl),
         sectionTitle('عام سوالات'),
         ...config.faq.map((f) => _infoCard('؟', f.q, f.a)),
         const SizedBox(height: 20),
@@ -4605,6 +5223,28 @@ Widget _languageCard() {
               subtitle: const Text('In-charge login: add donors for your own district'),
               trailing: const Icon(Icons.arrow_back_ios, size: 16),
               onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const InchargeDonorPage())),
+          ),
+      ),
+        const SizedBox(height: 8),
+        // v1.0.9 — blood camps (list + RSVP + reminder).
+        Card(
+            child: ListTile(
+                leading: const Icon(Icons.event, color: Color(0xFFC8102E)),
+              title: const Text('بلڈ کیمپ', style: TextStyle(fontWeight: FontWeight.w900)),
+              subtitle: const Text('Blood camps — list, RSVP, reminder'),
+              trailing: const Icon(Icons.arrow_back_ios, size: 16),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const CampsPage())),
+          ),
+      ),
+        const SizedBox(height: 8),
+        // v1.0.9 — server SOS board (all urgent requests).
+        Card(
+            child: ListTile(
+                leading: const Icon(Icons.emergency, color: Color(0xFFC8102E)),
+              title: const Text('فوری درخواستیں', style: TextStyle(fontWeight: FontWeight.w900)),
+              subtitle: const Text('Urgent requests board — group / district filter'),
+              trailing: const Icon(Icons.arrow_back_ios, size: 16),
+              onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SosBoardPage())),
           ),
       ),
         const SizedBox(height: 8),
@@ -4788,6 +5428,26 @@ Widget _languageCard() {
     setState(() => _donations = list);
   }
 
+  /// v1.0.9 — "update my server record": sends the latest donation
+  /// date to the Worker (match by email) so the directory shows the
+  /// availability badge. Local record is untouched on failure.
+  Future<void> _updateServerRecord() async {
+    if (_donations.isEmpty || _user == null) return;
+    setState(() {
+      _serverSyncBusy = true;
+      _serverSyncMessage = null;
+    });
+    final ApiResult<void> r = await ApiService.updateMyLastDonation(
+        _donations.last);
+    if (!mounted) return;
+    setState(() {
+      _serverSyncBusy = false;
+      _serverSyncMessage = r.ok
+          ? '✔ سرور ریکارڈ اپڈیٹ ہو گیا — ڈائریکٹری میں دستیابی ظاہر ہو گی۔'
+          : '⚠ سرور اپڈیٹ نہیں ہو سکا (${r.error}) — مقامی ریکارڈ محفوظ ہے۔';
+    });
+  }
+
   /// Personal donation tracker card: total count + milestone badge,
   /// days until next eligible donation, and the history list. All
   /// data lives in SharedPreferences on this phone only.
@@ -4864,6 +5524,27 @@ Widget _languageCard() {
                 ),
               ),
             ),
+            if (_user != null && _donations.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed:
+                      _serverSyncBusy ? null : _updateServerRecord,
+                  icon: const Icon(Icons.cloud_upload, size: 18),
+                  label: Text(_serverSyncBusy
+                      ? 'سرور پر اپڈیٹ ہو رہا ہے…'
+                      : 'سرور ریکارڈ بھی اپڈیٹ کریں (آخری عطیہ)'),
+                ),
+              ),
+              if (_serverSyncMessage != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(_serverSyncMessage!,
+                      style: const TextStyle(
+                          color: Colors.black54, fontSize: 13)),
+                ),
+            ],
             if (_donations.isNotEmpty) ...[
               const SizedBox(height: 10),
               const Text('عطیات کی تاریخیں:',
@@ -4962,7 +5643,8 @@ Widget _languageCard() {
   }
 
   Widget _leaderCard(
-      String image, String name, String role, String bio) {
+      String image, String name, String role, String bio,
+      {String remoteUrl = ''}) {
     return Card(
       margin: const EdgeInsets.only(top: 8),
       child: Padding(
@@ -4971,8 +5653,16 @@ Widget _languageCard() {
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(14),
-              child: Image.asset(image,
-                  width: 150, height: 190, fit: BoxFit.cover),
+              // v1.0.9: remote photo URL first, bundled asset fallback.
+              child: remoteUrl.trim().isEmpty
+                  ? Image.asset(image,
+                      width: 150, height: 190, fit: BoxFit.cover)
+                  : Image.network(remoteUrl,
+                      width: 150,
+                      height: 190,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Image.asset(image,
+                          width: 150, height: 190, fit: BoxFit.cover)),
             ),
             const SizedBox(height: 10),
             Text(name,
@@ -5240,11 +5930,13 @@ class _EligibilityScreenState extends State<EligibilityScreen> {
   }
 }
 
-/// Voluntary Unity rewarded ad card: "watch an ad to support the
-/// app". Purely opt-in — never gates a feature, never blocks a
-/// critical flow. Tapping plays a rewarded video; completing it shows
-/// a thank-you (the revenue goes to the app builder's Unity account —
-/// the app was built for the society free of charge).
+/// Voluntary Unity rewarded ad card (v1.0.9, user-confirmed
+/// 2026-11-30): the button itself carries the text
+/// "ایپ کو بہتر بنانے میں ہیلپ کریں" (remote-driven `support_ad_text`,
+/// bundled fallback = the same string) and tapping it plays a Unity
+/// rewarded video ad (BP_Rewarded_Android). Purely opt-in — never
+/// gates a feature, never blocks a critical flow; a failed ad is a
+/// silent no-op.
 class UnitySupportCard extends StatefulWidget {
   const UnitySupportCard({super.key});
 
@@ -5287,26 +5979,14 @@ class _UnitySupportCardState extends State<UnitySupportCard> {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      color: const Color(0xFFFFF8E7),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            const Text(
-              '📺 ایپ کو سپورٹ کریں',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'ایک مختصر اشتہار دیکھیں — اس سے ایپ کی دیکھ بھال اور '
-              'بہتری میں مدد ملے گی۔ '
-              'یہ مکمل طور پر اختیاری ہے۔',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.black54),
-            ),
-            const SizedBox(height: 12),
-            SizedBox(
+    return ValueListenableBuilder<RemoteConfig>(
+      valueListenable: remoteConfigService.notifier,
+      builder: (BuildContext context, RemoteConfig cfg, _) {
+        return Card(
+          color: const Color(0xFFFFF8E7),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
               width: double.infinity,
               child: ElevatedButton.icon(
                 onPressed: _busy ? null : _watchAd,
@@ -5318,7 +5998,8 @@ class _UnitySupportCardState extends State<UnitySupportCard> {
                             strokeWidth: 2, color: Colors.white),
                       )
                     : const Icon(Icons.play_circle_outline),
-                label: Text(_busy ? 'اشتہار چل رہا ہے…' : 'اشتہار دیکھیں'),
+                label: Text(
+                    _busy ? 'اشتہار چل رہا ہے…' : cfg.supportAdText),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFFC8102E),
                   foregroundColor: Colors.white,
@@ -5326,9 +6007,9 @@ class _UnitySupportCardState extends State<UnitySupportCard> {
                 ),
               ),
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }
