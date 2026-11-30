@@ -3,6 +3,14 @@
     <!-- Camera for feed-update photos (image_picker handles the runtime
          permission prompt; gallery uses the system photo picker). -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Location for SOS / blood requests (v1.0.9): the requester's
+         CURRENT location (GPS + Google Maps link) goes with the blood
+         request so donors can reach the patient — and with the
+         WhatsApp alert to Samiullah + Nigraan. The app asks at the
+         moment of the request; if denied, the user types the address
+         manually instead and the request still goes through. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- Lets the in-app updater fire the system install prompt for a
          downloaded APK. Android still requires the user's install tap;
          silent install is never attempted. -->

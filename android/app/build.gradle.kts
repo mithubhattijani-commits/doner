@@ -1,5 +1,7 @@
 plugins {
     id("com.android.application")
+    // Firebase (FCM): reads android/app/google-services.json. v1.0.9.
+    id("com.google.gms.google-services")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }

@@ -43,20 +43,20 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: echo "$KEYSTORE_BASE64" | base64 -d > android/app/doner.keystore
-      - name: Build debug APK (keystore-signed, uncompressed)
-        # DEBUG ONLY. No --split-per-abi, no shrinking, no compression:
-        # an uncompressed build is mandatory (a compressed build
-        # previously crashed on the user's phone). One universal APK:
-        # the stable release link and the single updater manifest URL
-        # both require one file.
+      - name: Build release APK (keystore-signed, uncompressed)
+        # RELEASE v1.0.9. No --split-per-abi, no shrinking, no
+        # compression: an uncompressed build is mandatory (a
+        # compressed build previously crashed on the user's phone).
+        # One universal APK: the stable release link and the single
+        # updater manifest URL both require one file.
         env:
           KEYSTORE_STORE_PASSWORD: ${{ secrets.KEYSTORE_STORE_PASSWORD }}
           KEYSTORE_KEY_PASSWORD: ${{ secrets.KEYSTORE_KEY_PASSWORD }}
-        run: flutter build apk --debug
+        run: flutter build apk --release --no-shrink
       - name: Verify APK
         run: |
           set -e
-          APK=build/app/outputs/flutter-apk/app-debug.apk
+          APK=build/app/outputs/flutter-apk/app-release.apk
           ls -la "$APK"
           md5sum "$APK"
           unzip -t "$APK" | tail -3
@@ -64,7 +64,9 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | head -1)
           "$AAPT2" dump badging "$APK" > badging.txt
           cat badging.txt
-          grep -F "package: name='com.doner.app' versionCode='9' versionName='1.0.8'" badging.txt
+          grep -F "package: name='com.doner.app' versionCode='10' versionName='1.0.9'" badging.txt
+          # Release must NOT be debuggable.
+          if grep -q "application-debuggable" badging.txt; then echo "FAIL: release APK is debuggable"; exit 1; fi
           grep -F "sdkVersion:'24'" badging.txt
           grep -F "targetSdkVersion:'36'" badging.txt
           grep -F "application-label:'Doner'" badging.txt
@@ -73,9 +75,9 @@ jobs:
           if [ "$ACTUAL_DIGEST" != "$EXPECTED_SIGNER_SHA256" ]; then echo "SIGNER MISMATCH: got $ACTUAL_DIGEST want $EXPECTED_SIGNER_SHA256"; exit 1; fi
           echo "VERIFY OK: package/version/label/SDKs/signer all match Doner day-1 key"
           # Updater manifest URL must be baked into the shipped code.
-          # DEBUG builds carry Dart code as assets/flutter_assets/
-          # kernel_blob.bin (no libapp.so); release/profile would use
-          # lib/<abi>/libapp.so. Check whichever is present.
+          # RELEASE builds carry Dart code as lib/<abi>/libapp.so;
+          # debug would use assets/flutter_assets/kernel_blob.bin.
+          # Check whichever is present.
           if unzip -l "$APK" | grep -q "assets/flutter_assets/kernel_blob.bin"; then
             CODE_BLOB="assets/flutter_assets/kernel_blob.bin"
           else
@@ -94,10 +96,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create latest --title "Latest Build" --notes "Automated build from ${{ github.sha }}" 2>/dev/null || true
-          gh release upload latest build/app/outputs/flutter-apk/app-debug.apk --clobber
+          gh release upload latest build/app/outputs/flutter-apk/app-release.apk --clobber
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: doner-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          name: doner-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error

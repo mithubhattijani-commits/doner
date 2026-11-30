@@ -142,6 +142,27 @@ class MainActivity : FlutterActivity() {
                             result.error("QUERY_FAILED", e.message, null)
                         }
                     }
+                    "removeDownload" -> {
+                        // v1.0.9 (Jaani Build 13 mirror): removes a
+                        // DownloadManager entry AND its (partial)
+                        // file — the cleanup half of the Dart side's
+                        // enqueue-time reconciliation. Without it a
+                        // failed entry + its file stayed forever and
+                        // poisoned retries.
+                        try {
+                            val downloadId =
+                                (call.argument<Any>("downloadId") as? Number)?.toLong()
+                            if (downloadId == null) {
+                                result.error("NO_ID", "Missing download ID", null)
+                                return@setMethodCallHandler
+                            }
+                            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                            val removed = dm.remove(downloadId)
+                            result.success(removed > 0)
+                        } catch (e: Exception) {
+                            result.error("REMOVE_FAILED", e.message, null)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }

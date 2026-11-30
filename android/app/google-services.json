@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "165764938885",
+    "project_id": "doner-8c2c1",
+    "storage_bucket": "doner-8c2c1.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:165764938885:android:60588f5d650e8d70a47dec",
+        "android_client_info": {
+          "package_name": "com.doner.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB0d-fo7fumqyvItV-QsJLHHKyHNNxc5I4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
