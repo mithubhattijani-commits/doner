@@ -129,6 +129,11 @@ Future<void> main() async {
   await FeaturedBoost.refresh();
   await AppLanguage.load();
   runApp(const DonerApp());
+  // Firebase push (FCM): best-effort bootstrap, never blocks startup.
+  // Token registration itself happens in the Info tab via
+  // PushService.sync once the user is loaded (see
+  // services/push_service.dart).
+  unawaited(FirebasePush.init());
   // Launch fetch: refreshes content in the background. On any failure
   // the cached/default config stays in place (fail-soft, silent).
   ConfigService.refresh();
