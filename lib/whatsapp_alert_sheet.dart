@@ -11,7 +11,7 @@
 /// step gated on credentials the user has not provided.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 /// Samiullah Bhatti — Doner chairman (public central contact).

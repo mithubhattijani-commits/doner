@@ -7,7 +7,7 @@
 /// in the Directory once the Worker returns them via GET /api/areas.
 library;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'data.dart';
 import 'services/api_service.dart';
